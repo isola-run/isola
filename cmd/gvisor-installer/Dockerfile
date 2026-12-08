@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Alpine (not distroless): the installer needs nsenter to run systemctl and
 # containerd in the host's mount namespace, and runs as root by design
 # (privileged DaemonSet that writes host paths).
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache util-linux-misc
 
