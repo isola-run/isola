@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"context"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -24,7 +25,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sandboxv1alpha1 "github.com/isola-run/isola/api/v1alpha1"
@@ -176,6 +180,8 @@ var _ = Describe("Sandbox Controller", func() {
 
 		It("should set Succeeded=True with Timeout reason when sandbox times out", func() {
 			sandboxName := "sandbox-timeout-condition"
+			recorder := events.NewFakeRecorder(10)
+			reconciler.Recorder = recorder
 
 			timeout := int64(1)
 			createSandbox(ctx, sandboxName, func(s *sandboxv1alpha1.Sandbox) {
@@ -202,6 +208,7 @@ var _ = Describe("Sandbox Controller", func() {
 			// Reconcile to persist TimeoutAt
 			_, err = doReconcile(ctx, reconciler, sandboxName)
 			Expect(err).NotTo(HaveOccurred())
+			drainRecorderEvents(recorder.Events)
 
 			// Advance past timeout
 			fakeClock.Advance(2 * time.Second)
@@ -217,6 +224,13 @@ var _ = Describe("Sandbox Controller", func() {
 			// (timeout is normal lifecycle completion, not failure)
 			sandbox := getSandbox(ctx, sandboxName)
 			Expect(hasConditionWithReason(sandbox, sandboxv1alpha1.SandboxSucceededCondition, metav1.ConditionTrue, CondReasonTimeout)).To(BeTrue())
+			Expect(recorder.Events).To(Receive(Equal("Normal Timeout Sandbox timed out")))
+
+			// Finalization can span several reconciles while the snapshot is pending.
+			drainRecorderEvents(recorder.Events)
+			_, err = doReconcile(ctx, reconciler, sandboxName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
 		})
 
 		It("should schedule requeue before timeout", func() {
@@ -401,8 +415,10 @@ var _ = Describe("Sandbox Controller", func() {
 			reconciler = newTestReconciler(fakeClock)
 		})
 
-		It("should delete sandbox when pod not ready after startup deadline", func() {
+		DescribeTable("should report and delete a sandbox past its startup deadline", func(failStatusPatch bool) {
 			sandboxName := "sandbox-startup-timeout-delete"
+			recorder := events.NewFakeRecorder(10)
+			reconciler.Recorder = recorder
 
 			createSandbox(ctx, sandboxName, func(s *sandboxv1alpha1.Sandbox) {
 				s.Spec.StartupTimeoutSeconds = ptr.To(int64(10))
@@ -426,22 +442,38 @@ var _ = Describe("Sandbox Controller", func() {
 			// which may differ from the FakeClock's initial value.
 			fakeClock.Set(pod.CreationTimestamp.Add(11 * time.Second))
 
+			drainRecorderEvents(recorder.Events)
+			if failStatusPatch {
+				c, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+				Expect(err).NotTo(HaveOccurred())
+				reconciler.Client = interceptor.NewClient(c, interceptor.Funcs{
+					SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+						return errors.NewServiceUnavailable("status temporarily unavailable")
+					},
+				})
+			}
+
 			// Reconcile detects startup timeout and issues Delete (sets DeletionTimestamp
 			// but the finalizer keeps the object around)
 			_, err = doReconcile(ctx, reconciler, sandboxName)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(Equal("Warning StartupTimeoutExceeded pod not ready within 10s of creation")))
 
-			// Sandbox still exists (finalizer holds it) — verify Succeeded=False was set
 			sandbox := getSandbox(ctx, sandboxName)
-			Expect(hasConditionWithReason(sandbox, sandboxv1alpha1.SandboxSucceededCondition, metav1.ConditionFalse, CondReasonStartupTimeoutExceeded)).To(BeTrue())
+			Expect(sandbox.DeletionTimestamp).NotTo(BeNil())
+			Expect(hasConditionWithReason(sandbox, sandboxv1alpha1.SandboxSucceededCondition, metav1.ConditionFalse, CondReasonStartupTimeoutExceeded)).To(Equal(!failStatusPatch))
 
 			// Second reconcile runs the finalizer, removes it, and the object is deleted
+			reconciler.Client = k8sClient
 			_, err = doReconcile(ctx, reconciler, sandboxName)
 			Expect(err).NotTo(HaveOccurred())
 
 			err = k8sClient.Get(ctx, types.NamespacedName{Name: sandboxName, Namespace: testNamespace}, &sandboxv1alpha1.Sandbox{})
 			Expect(err).To(Satisfy(errors.IsNotFound))
-		})
+		},
+			Entry("with the timeout condition persisted", false),
+			Entry("even when the status patch fails", true),
+		)
 
 		It("should not fire startup timeout when pod becomes ready before deadline", func() {
 			sandboxName := "sandbox-startup-ready-before"
