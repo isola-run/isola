@@ -820,7 +820,6 @@ func (r *SandboxReconciler) determineSucceededCondition(sandbox *sandboxv1alpha1
 
 func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	// todo benl: pass params by value sometimes, to avoid dereferencing nils by accident
-	// todo benl: add r.RecordEvent for events (observability)
 	log := logf.FromContext(ctx)
 
 	log.Info("Reconciling Sandbox")
@@ -884,10 +883,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if optionalTimeoutAt != nil && r.clock().Now().After(optionalTimeoutAt.Time) {
-		log.Info("Sandbox timed out")
-
-		if err := r.markSandboxSucceeded(ctx, baseSandbox, sandbox, CondReasonTimeout, "Sandbox timed out"); err != nil {
+		const msg = "Sandbox timed out"
+		log.Info(msg)
+		alreadyTerminal := meta.FindStatusCondition(sandbox.Status.Conditions, sandboxv1alpha1.SandboxSucceededCondition) != nil
+		if err := r.markSandboxSucceeded(ctx, baseSandbox, sandbox, CondReasonTimeout, msg); err != nil {
 			return ctrl.Result{}, err
+		}
+		// Snapshot finalization can requeue this branch after the timeout is recorded.
+		if !alreadyTerminal {
+			r.Recorder.Eventf(sandbox, nil, corev1.EventTypeNormal, CondReasonTimeout, "Finalize", "%s", msg)
 		}
 
 		res, cleanupDone, err := r.finalizeSandbox(ctx, sandbox, baseSandbox)
@@ -914,8 +918,13 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if r.clock().Now().After(startupDeadline) {
 			log.Info("Startup timeout exceeded", "deadline", startupDeadline)
 			msg := fmt.Sprintf("pod not ready within %ds of creation", *sandbox.Spec.StartupTimeoutSeconds)
+			alreadyTerminal := meta.FindStatusCondition(sandbox.Status.Conditions, sandboxv1alpha1.SandboxSucceededCondition) != nil
 			if err := r.markSandboxFailed(ctx, baseSandbox, sandbox, CondReasonStartupTimeoutExceeded, msg); err != nil {
 				log.Error(err, "Failed to patch startup timeout condition")
+			}
+			// Deletion proceeds even if the status patch failed.
+			if !alreadyTerminal {
+				r.Recorder.Eventf(sandbox, nil, corev1.EventTypeWarning, CondReasonStartupTimeoutExceeded, "Delete", "%s", msg)
 			}
 			if err := r.Delete(ctx, sandbox); err != nil {
 				return ctrl.Result{}, client.IgnoreNotFound(err)
